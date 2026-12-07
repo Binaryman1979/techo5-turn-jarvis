@@ -1,0 +1,10 @@
+{
+  "id": "techo5-turn-jarvis",
+  "version": "0.1.0",
+  "command": ["techo5-turn-jarvis"],
+  "ports": [],
+  "root": false,
+  "memory_mb": 8,
+  "api": 1,
+  "capabilities": ["turn.style"]
+}

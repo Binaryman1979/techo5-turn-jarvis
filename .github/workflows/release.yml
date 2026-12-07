@@ -1,0 +1,52 @@
+# Builds the add-on and publishes a GitHub release when a tag like v0.1.0 is pushed.
+# The release gets what the TECHO5 catalog asks for: one static binary per architecture,
+# addon.json, SHA256SUMS, and a build provenance attestation.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Check the tag matches addon.json
+        run: |
+          want="${GITHUB_REF_NAME#v}"
+          have="$(python3 -c 'import json;print(json.load(open("addon.json"))["version"])')"
+          test "$want" = "$have" || { echo "tag $GITHUB_REF_NAME but addon.json says $have"; exit 1; }
+
+      - name: Test
+        run: go test ./...
+
+      - name: Build
+        run: |
+          mkdir dist
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=7 go build -trimpath -ldflags "-s -w" -o dist/techo5-turn-jarvis-arm .
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "-s -w" -o dist/techo5-turn-jarvis-arm64 .
+          cp addon.json dist/
+          cd dist && sha256sum techo5-turn-jarvis-arm techo5-turn-jarvis-arm64 addon.json > SHA256SUMS
+
+      - uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/techo5-turn-jarvis-arm
+            dist/techo5-turn-jarvis-arm64
+            dist/addon.json
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/* --title "$GITHUB_REF_NAME" --notes "Jarvis ring look for TECHO5 Dots."
