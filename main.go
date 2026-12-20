@@ -3,10 +3,15 @@
 //
 //   - listening: an ice-cyan scanner, two heads sweeping from the top down both sides and back
 //   - thinking:  two gold comets orbiting opposite each other
-//   - replying:  an ice-cyan standing wave (three bright lobes that swap with the three between them)
+//   - replying:  the gold orbits go on until Jarvis is actually heard, then an ice-cyan standing wave
+//     (three bright lobes that swap with the three between them)
 //
 // It is a ring-only pack (no screen pictures), built from the techo5-turn-pulse sample. It sends the
-// pack once after hello (turn.pack) and then only waits: the device plays it during turns.
+// pack after hello (turn.pack). Since v0.2.0 it also listens to the voice events (voice.events, voice1)
+// and swaps the replying look when the reply's sound reaches the speaker: the replying event comes again
+// with "audio": true then (TECHO5 v1.6.73 / dot-v1.0.100, #962). The Dot reads a look's frames afresh
+// every frame, so the new pack shows at once. A reply with no sound keeps the orbits; if the device never
+// says audio (older firmware), the wave starts after waveFallback anyway.
 //
 // On the Dot, pick "Jarvis (add-on)" per phase in Wake word effect / Thinking effect / Replying effect.
 // Choosing it only for Thinking and Replying keeps the Dot's own wake effect (Ice Scanner by day,
@@ -15,6 +20,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log"
 	"math"
@@ -31,6 +37,10 @@ func main() {
 	}
 }
 
+// waveFallback is how long the replying look waits for "audio": true before showing the wave anyway, for a
+// device that never sends it (firmware before dot-v1.0.100).
+const waveFallback = 3 * time.Second
+
 func run() error {
 	path := os.Getenv(addonapi.EnvSocket)
 	if path == "" {
@@ -43,21 +53,114 @@ func run() error {
 		return err
 	}
 	defer c.Close()
-	if err := c.SetTurnPack(ctx, pack()); err != nil {
+	if err := c.SetTurnPack(ctx, pack(false)); err != nil {
 		cancel()
 		return fmt.Errorf("pack: %w", err)
 	}
 	cancel()
 	log.Printf("Jarvis ring look is set")
-	// Nothing more to do: the device plays the look. Events are read so the connection stays healthy;
-	// when it closes the add-on exits, the device starts it again, and it sends the pack again.
+
+	// Packs are sent from their own goroutine, latest wins, so the event loop never waits on the device.
+	want := make(chan bool, 1)
+	go sendPacks(c, want)
+	ask := func(wave bool) {
+		select {
+		case <-want:
+		default:
+		}
+		want <- wave
+	}
+
+	s := &swapper{}
+	var fallback <-chan time.Time
 	for {
 		select {
-		case <-c.Events():
+		case ev := <-c.Events():
+			if ev.Event != addonapi.EventVoice {
+				continue
+			}
+			var v addonapi.VoiceEvent
+			if err := json.Unmarshal(ev.Data, &v); err != nil {
+				continue
+			}
+			wave, changed, armFallback := s.voice(v)
+			fallback = nil
+			if armFallback {
+				fallback = time.After(waveFallback)
+			}
+			if changed {
+				ask(wave)
+			}
+		case <-fallback:
+			fallback = nil
+			if s.timeout() {
+				ask(true)
+			}
 		case <-c.Done():
+			// The device closed the connection (it is stopping the add-on, or a write to it failed).
+			// The Dot starts the add-on again on its own, so just say so and exit.
+			log.Printf("connection to the device closed")
 			return nil
 		}
 	}
+}
+
+// sendPacks sends the pack with or without the wave each time one is asked for.
+func sendPacks(c *addonapi.Client, want <-chan bool) {
+	for {
+		select {
+		case wave := <-want:
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			if err := c.SetTurnPack(ctx, pack(wave)); err != nil {
+				log.Printf("pack (wave %v): %v", wave, err)
+			}
+			cancel()
+		case <-c.Done():
+			return
+		}
+	}
+}
+
+// swapper decides from the voice events whether the replying look is the wave (the answer is heard) or
+// the orbits (Home Assistant has handed over the answer but nothing sounds yet).
+type swapper struct {
+	wave     bool // the pack sent last has the wave as its replying look
+	replying bool // in a replying phase that has not sounded yet
+}
+
+// voice takes one voice event. It says which replying look to send, whether that is a change, and
+// whether to start the fallback clock.
+func (s *swapper) voice(v addonapi.VoiceEvent) (wave, changed, armFallback bool) {
+	switch {
+	case v.State == addonapi.VoiceReplying && v.Audio:
+		s.replying = false
+		wave, changed = s.set(true)
+		return wave, changed, false
+	case v.State == addonapi.VoiceReplying:
+		s.replying = true
+		wave, changed = s.set(false)
+		return wave, changed, true
+	default: // listening, thinking, idle: the next reply starts on the orbits again
+		s.replying = false
+		wave, changed = s.set(false)
+		return wave, changed, false
+	}
+}
+
+// timeout is the fallback clock running out: the wave, if the reply still hasn't said it sounds.
+func (s *swapper) timeout() bool {
+	if !s.replying || s.wave {
+		return false
+	}
+	s.replying = false
+	s.wave = true
+	return true
+}
+
+func (s *swapper) set(wave bool) (bool, bool) {
+	changed := s.wave != wave
+	s.wave = wave
+	return wave, changed
 }
 
 // The colors of Brent's HA-driven look (automation jarvis_custom_ring), as rgb 0-255.
@@ -80,12 +183,17 @@ func hex(c rgb, k float64) string {
 	return fmt.Sprintf("%02x%02x%02x", uint8(c.r*k+0.5), uint8(c.g*k+0.5), uint8(c.b*k+0.5))
 }
 
-// pack is the whole ring look.
-func pack() addonapi.TurnPack {
+// pack is the whole ring look. With wave false the replying phase shows the thinking orbits (the answer
+// is handed over but not heard yet); with wave true it shows the standing wave.
+func pack(wave bool) addonapi.TurnPack {
+	replying := orbits()
+	if wave {
+		replying = standingWave()
+	}
 	return addonapi.TurnPack{Ring: map[string]addonapi.TurnRing{
 		addonapi.TurnListening: scanner(),
 		addonapi.TurnThinking:  orbits(),
-		addonapi.TurnReplying:  standingWave(),
+		addonapi.TurnReplying:  replying,
 	}}
 }
 
